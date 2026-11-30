@@ -598,22 +598,23 @@ def write_styled_excel(df_out: pd.DataFrame, path: str) -> None:
 
 
 def main() -> None:
+    script_dir = os.path.dirname(os.path.abspath(__file__))
     parser = argparse.ArgumentParser(
         description="Investigate Bronze Layer issues for Silver population failures."
     )
     parser.add_argument(
         "--input",
-        default="/home/softsensor/Desktop/November/issues_in_silver_population/all.xlsx",
+        default=os.path.join(script_dir, "all.xlsx"),
         help="Path to all.xlsx",
     )
     parser.add_argument(
         "--output-xlsx",
-        default="/home/softsensor/Desktop/November/issues_in_silver_population/bronze_silver_issue_report.xlsx",
+        default=os.path.join(script_dir, "bronze_silver_issue_report.xlsx"),
         help="Output Excel path",
     )
     parser.add_argument(
         "--output-csv",
-        default="/home/softsensor/Desktop/November/issues_in_silver_population/bronze_silver_issue_report.csv",
+        default=os.path.join(script_dir, "bronze_silver_issue_report.csv"),
         help="Output CSV path",
     )
     parser.add_argument(
