@@ -34,6 +34,7 @@ DEFAULT_RAW_S3_ROOT = (
     "55f24056-457d-4fa3-8b3e-37e087c38424/volumes/"
     "c64fa424-f253-41fb-88aa-7cc7169eea13/final_bronze_output"
 )
+DEFAULT_OUTPUT_S3_PREFIX = "s3://dhms-new-stgae/DHMS/NSV/Silver/logs check/"
 
 OUTPUT_COLUMNS = [
     "zone",
@@ -618,6 +619,16 @@ def main() -> None:
         help="Output CSV path",
     )
     parser.add_argument(
+        "--output-s3-prefix",
+        default=os.environ.get("OUTPUT_S3_PREFIX", DEFAULT_OUTPUT_S3_PREFIX),
+        help="S3 prefix where output reports are uploaded when AWS credentials are available",
+    )
+    parser.add_argument(
+        "--no-s3-upload",
+        action="store_true",
+        help="Do not upload output reports to S3",
+    )
+    parser.add_argument(
         "--offline",
         action="store_true",
         help="Skip S3 queries and generate report from all.xlsx only",
@@ -717,6 +728,14 @@ def main() -> None:
 
     print(f"Saved Excel report: {args.output_xlsx}")
     print(f"Saved CSV report:   {args.output_csv}")
+
+    if s3_client is not None and not args.no_s3_upload and args.output_s3_prefix:
+        out_bucket, out_prefix = parse_s3_uri(args.output_s3_prefix)
+        for local_path in (args.output_xlsx, args.output_csv):
+            filename = os.path.basename(local_path)
+            s3_key = f"{out_prefix}/{filename}" if out_prefix else filename
+            s3_client.upload_file(local_path, out_bucket, s3_key)
+            print(f"Uploaded to S3:     s3://{out_bucket}/{s3_key}")
 
 
 if __name__ == "__main__":
