@@ -16,7 +16,6 @@ from __future__ import annotations
 import argparse
 import io
 import os
-import re
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from dataclasses import dataclass, field
 from typing import Any
@@ -34,6 +33,7 @@ DEFAULT_RAW_S3_ROOT = (
     "55f24056-457d-4fa3-8b3e-37e087c38424/volumes/"
     "c64fa424-f253-41fb-88aa-7cc7169eea13/final_bronze_output"
 )
+DEFAULT_INPUT_S3_URI = "s3://dhms-new-stgae/DHMS/NSV/Silver/logs check/all.xlsx"
 DEFAULT_OUTPUT_S3_PREFIX = "s3://dhms-new-stgae/DHMS/NSV/Silver/logs check/"
 
 OUTPUT_COLUMNS = [
@@ -116,6 +116,16 @@ def check_aws_credentials() -> tuple[bool, str]:
         return False, str(exc)
 
 
+def read_excel_from_s3(s3_client: Any, uri: str) -> pd.DataFrame:
+    """Download an Excel workbook from S3 and read the required worksheet."""
+    bucket, key = parse_s3_uri(uri)
+    response = s3_client.get_object(Bucket=bucket, Key=key)
+    workbook_bytes = response["Body"].read()
+    return pd.read_excel(
+        io.BytesIO(workbook_bytes), sheet_name="Survey Logs Check", header=1
+    )
+
+
 def list_s3_objects(s3_client: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
     """List all S3 objects under a given prefix."""
     paginator = s3_client.get_paginator("list_objects_v2")
@@ -125,13 +135,11 @@ def list_s3_objects(s3_client: Any, bucket: str, prefix: str) -> list[dict[str, 
             key = obj["Key"]
             if key.endswith("/"):
                 continue
-            objects.append(
-                {
-                    "key": key,
-                    "name": key.split("/")[-1],
-                    "size": obj.get("Size", 0),
-                }
-            )
+            objects.append({
+                "key": key,
+                "name": key.split("/")[-1],
+                "size": obj.get("Size", 0),
+            })
     return objects
 
 
@@ -141,24 +149,15 @@ def find_upc_anywhere(
     """Search candidate Zone=* prefixes under root_prefix for a given UPC."""
     matches: list[str] = []
     paginator = s3_client.get_paginator("list_objects_v2")
-    # List Zone=*/ folders first
-    for page in paginator.paginate(
-        Bucket=bucket, Prefix=f"{root_prefix}/", Delimiter="/"
-    ):
+    for page in paginator.paginate(Bucket=bucket, Prefix=f"{root_prefix}/", Delimiter="/"):
         for cp in page.get("CommonPrefixes", []):
             zone_prefix = cp["Prefix"]
-            for sub_page in paginator.paginate(
-                Bucket=bucket, Prefix=zone_prefix, Delimiter="/"
-            ):
+            for sub_page in paginator.paginate(Bucket=bucket, Prefix=zone_prefix, Delimiter="/"):
                 for phase_cp in sub_page.get("CommonPrefixes", []):
-                    for cyc_page in paginator.paginate(
-                        Bucket=bucket, Prefix=phase_cp["Prefix"], Delimiter="/"
-                    ):
+                    for cyc_page in paginator.paginate(Bucket=bucket, Prefix=phase_cp["Prefix"], Delimiter="/"):
                         for cyc_cp in cyc_page.get("CommonPrefixes", []):
                             candidate = f"{cyc_cp['Prefix']}UPC={upc}/"
-                            resp = s3_client.list_objects_v2(
-                                Bucket=bucket, Prefix=candidate, MaxKeys=1
-                            )
+                            resp = s3_client.list_objects_v2(Bucket=bucket, Prefix=candidate, MaxKeys=1)
                             if resp.get("KeyCount", 0) > 0:
                                 matches.append(candidate)
     return matches
@@ -178,8 +177,6 @@ def inspect_bronze_file_content(
     size = obj["size"]
     if size == 0:
         return [f"File '{name}' is empty (0 bytes)."]
-
-    # Only download reasonably sized tabular files (< 50 MB) for inspection
     if size > 50 * 1024 * 1024:
         return []
 
@@ -203,7 +200,6 @@ def inspect_bronze_file_content(
 
         if df is None:
             return []
-
         if df.empty:
             findings.append(f"File '{name}' has 0 data rows.")
             return findings
@@ -221,24 +217,16 @@ def inspect_bronze_file_content(
         if need_na_float:
             na_cols = [c for c in cols if df[c].isna().any()]
             if na_cols:
-                findings.append(
-                    f"File '{name}' has empty (NA) cells in columns: {na_cols[:8]}."
-                )
+                findings.append(f"File '{name}' has empty (NA) cells in columns: {na_cols[:8]}.")
 
-        if need_chainage and any(
-            k in lower for k in ("chainage", "geometry", "gps", "master")
-        ):
-            findings.append(
-                f"Chainage/geometry file '{name}' has {len(df)} rows and columns {cols[:8]}."
-            )
+        if need_chainage and any(k in lower for k in ("chainage", "geometry", "gps", "master")):
+            findings.append(f"Chainage/geometry file '{name}' has {len(df)} rows and columns {cols[:8]}.")
 
         if need_ca_len:
             start_col = next((c for c in cols if "start" in c.lower() and "chain" in c.lower()), None)
             end_col = next((c for c in cols if "end" in c.lower() and "chain" in c.lower()), None)
             if start_col and end_col:
-                diffs = pd.to_numeric(df[end_col], errors="coerce") - pd.to_numeric(
-                    df[start_col], errors="coerce"
-                )
+                diffs = pd.to_numeric(df[end_col], errors="coerce") - pd.to_numeric(df[start_col], errors="coerce")
                 bad = df[diffs.abs() > 1000]
                 if not bad.empty:
                     findings.append(
@@ -268,7 +256,6 @@ def inspect_bronze_survey(
     """Inspect Bronze S3 folders for a single survey."""
     info = BronzeInspection()
     if s3_client is None:
-        info.queried = False
         return info
 
     info.queried = True
@@ -294,11 +281,7 @@ def inspect_bronze_survey(
 
         for obj in info.files[:25]:
             bucket_for_obj = nsv_bucket if info.found_in_nsv else bkp_bucket
-            info.file_findings.extend(
-                inspect_bronze_file_content(
-                    s3_client, bucket_for_obj, obj, error_text, sections
-                )
-            )
+            info.file_findings.extend(inspect_bronze_file_content(s3_client, bucket_for_obj, obj, error_text, sections))
     except (ClientError, BotoCoreError) as exc:
         info.error_note = f"S3 read error: {exc}"
 
@@ -314,42 +297,21 @@ def explain_error_simple(error_val: Any, status: str) -> str:
 
     err = str(error_val).strip()
     if "KeyError: 'Cracking'" in err:
-        return (
-            "The program looked for a column named 'Cracking' in the Bronze data file, "
-            "but that column is missing or has a different name."
-        )
+        return "The program looked for a column named 'Cracking' in the Bronze data file, but that column is missing or has a different name."
     if "No module named 'openpyxl'" in err:
-        return (
-            "The program tried to open an Excel (.xlsx) file, but the 'openpyxl' tool "
-            "is not installed on the server."
-        )
+        return "The program tried to open an Excel (.xlsx) file, but the 'openpyxl' tool is not installed on the server."
     if "NAType" in err and "float()" in err:
-        return (
-            "The program tried to read a number from a cell, but the cell is empty (NA) "
-            "instead of a number."
-        )
+        return "The program tried to read a number from a cell, but the cell is empty (NA) instead of a number."
     if "KeyboardInterrupt" in err:
         return "The job stopped before it finished because the system or user cancelled it."
     if "Survey prefix not found in candidate zones" in err:
-        return (
-            "The program could not find the survey folder in the expected Zone folders "
-            "in Bronze."
-        )
+        return "The program could not find the survey folder in the expected Zone folders in Bronze."
     if err.startswith("run_summary.csv missing at"):
-        return (
-            "The run summary file (run_summary.csv) is missing from the Silver log folder, "
-            "so we cannot confirm if the run finished."
-        )
+        return "The run summary file (run_summary.csv) is missing from the Silver log folder, so we cannot confirm if the run finished."
     return f"The job failed with this error: {err}"
 
 
-def explain_18_parquets(
-    val_18p: Any,
-    tables_val: Any,
-    status: str,
-    sections: list[str],
-    bronze: BronzeInspection,
-) -> str:
+def explain_18_parquets(val_18p: Any, tables_val: Any, status: str, sections: list[str], bronze: BronzeInspection) -> str:
     """Explain why there are fewer than 18 Parquet files in simple language."""
     if str(val_18p).strip().upper() == "YES":
         return "YES"
@@ -360,30 +322,15 @@ def explain_18_parquets(
     if bronze.queried and not bronze.found_in_nsv and not bronze.found_in_backup:
         base = f"NO - {tables_str} of 18 parquets exist. The survey folder is missing in Bronze."
     elif st == "NOT_FOUND":
-        base = (
-            f"NO - {tables_str} of 18 parquets exist. The program did not find the survey "
-            "folder in Bronze, so it built 0 tables."
-        )
+        base = f"NO - {tables_str} of 18 parquets exist. The program did not find the survey folder in Bronze, so it built 0 tables."
     elif st == "FAILED":
-        base = (
-            f"NO - {tables_str} of 18 parquets exist. The job crashed with an error before "
-            "it could write all 18 Parquet files."
-        )
+        base = f"NO - {tables_str} of 18 parquets exist. The job crashed with an error before it could write all 18 Parquet files."
     elif st == "MISSING_LOG":
-        base = (
-            f"NO - {tables_str} of 18 parquets exist. The run log is missing and the "
-            "output is incomplete."
-        )
+        base = f"NO - {tables_str} of 18 parquets exist. The run log is missing and the output is incomplete."
     elif any("V1" in s or "V9" in s for s in sections):
-        base = (
-            f"NO - Only {tables_str} of 18 parquets exist. The chainage and geometry "
-            "tables have 0 rows, so the rest of the 18 tables could not be built."
-        )
+        base = f"NO - Only {tables_str} of 18 parquets exist. The chainage and geometry tables have 0 rows, so the rest of the 18 tables could not be built."
     elif tables_str == "17":
-        base = (
-            "NO - 17 of 18 parquets exist. 1 table is missing (usually because that defect "
-            "type, such as potholes, had no data or its Bronze file was missing/empty)."
-        )
+        base = "NO - 17 of 18 parquets exist. 1 table is missing (usually because that defect type, such as potholes, had no data or its Bronze file was missing/empty)."
     else:
         base = f"NO - Only {tables_str} of 18 parquets exist."
 
@@ -400,86 +347,40 @@ def explain_dq_item(section: str, check: str, scope: str, detail: str) -> str:
     dtl = detail.strip()
 
     if sec == "dlm_logs":
-        return (
-            "The Silver validation report file (dq_report.csv) is missing from the log "
-            "folder. Fix: Re-run the Silver job and make sure it writes the log files."
-        )
+        return "The Silver validation report file (dq_report.csv) is missing from the log folder. Fix: Re-run the Silver job and make sure it writes the log files."
     if sec.startswith("V1"):
-        return (
-            f"Table '{scp}' is empty (0 rows). The Bronze source data for '{scp}' is "
-            "missing or has no valid rows. Fix: Check the Bronze input file and re-run."
-        )
+        return f"Table '{scp}' is empty (0 rows). The Bronze source data for '{scp}' is missing or has no valid rows. Fix: Check the Bronze input file and re-run."
     if sec.startswith("V2"):
-        return (
-            f"Parent 1 km summary check failed for '{scp}' ({chk} {dtl}). "
-            "Fix: Check LHS/RHS side labels and 1 km average values in Bronze."
-        )
+        return f"Parent 1 km summary check failed for '{scp}' ({chk} {dtl}). Fix: Check LHS/RHS side labels and 1 km average values in Bronze."
     if sec.startswith("V3"):
         if "1000" in chk:
-            return (
-                f"In table '{scp}', a road section is longer than 1000 meters. "
-                "Each CA section must be 1000 meters or less. "
-                "Fix: Fix the start/end chainage in Bronze so each row is <= 1000 m."
-            )
-        return (
-            f"CA child check failed for '{scp}' ({chk} {dtl}). "
-            "Fix: Verify lane intervals and thresholds in Bronze."
-        )
+            return f"In table '{scp}', a road section is longer than 1000 meters. Each CA section must be 1000 meters or less. Fix: Fix the start/end chainage in Bronze so each row is <= 1000 m."
+        return f"CA child check failed for '{scp}' ({chk} {dtl}). Fix: Verify lane intervals and thresholds in Bronze."
     if sec.startswith("V4"):
-        return (
-            f"IRC 100m check failed for '{scp}' ({chk} {dtl}). "
-            "Fix: Verify 100m chainage intervals and IRC values in Bronze."
-        )
+        return f"IRC 100m check failed for '{scp}' ({chk} {dtl}). Fix: Verify 100m chainage intervals and IRC values in Bronze."
     if sec.startswith("V5"):
-        return (
-            f"10m check failed for '{scp}' ({chk} {dtl}). "
-            "Every 10m step needs both 'As per CA' and 'As per IRC' rows. "
-            "Fix: Check Bronze 10m records."
-        )
+        return f"10m check failed for '{scp}' ({chk} {dtl}). Every 10m step needs both 'As per CA' and 'As per IRC' rows. Fix: Check Bronze 10m records."
     if sec.startswith("V6"):
-        return (
-            f"Potholes check failed for '{scp}' ({chk} {dtl}). "
-            "Fix: Remove duplicate pothole IDs or fix missing fields in Bronze."
-        )
+        return f"Potholes check failed for '{scp}' ({chk} {dtl}). Fix: Remove duplicate pothole IDs or fix missing fields in Bronze."
     if sec.startswith("V7"):
-        return (
-            f"Parent-child link check failed for '{scp}' ({chk} {dtl}). "
-            "Fix: Make sure every child row links to a valid parent ID and matching side."
-        )
+        return f"Parent-child link check failed for '{scp}' ({chk} {dtl}). Fix: Make sure every child row links to a valid parent ID and matching side."
     if sec.startswith("V8"):
-        return (
-            f"Defect ID check failed for '{scp}' ({chk} {dtl}). "
-            "Breach rows must have a display_defect_id; normal rows must not. "
-            "Fix: Re-run ID generation."
-        )
+        return f"Defect ID check failed for '{scp}' ({chk} {dtl}). Breach rows must have a display_defect_id; normal rows must not. Fix: Re-run ID generation."
     if sec.startswith("V9"):
         if "empty" in chk.lower():
-            return (
-                f"Table '{scp}' (master_chainage) is completely empty. Without road "
-                "chainage and GPS coordinates, Silver tables cannot be built. "
-                "Fix: Add valid chainage and GPS (lat/long) data to Bronze and re-run."
-            )
-        return (
-            f"Chainage/GPS check failed for '{scp}' ({chk} {dtl}). "
-            "Fix: Check 10m grid, lat/long coverage, and start <= end chainage in Bronze."
-        )
+            return f"Table '{scp}' (master_chainage) is completely empty. Without road chainage and GPS coordinates, Silver tables cannot be built. Fix: Add valid chainage and GPS (lat/long) data to Bronze and re-run."
+        return f"Chainage/GPS check failed for '{scp}' ({chk} {dtl}). Fix: Check 10m grid, lat/long coverage, and start <= end chainage in Bronze."
     return f"Validation check failed in {sec} for '{scp}': {chk} {dtl}."
 
 
-def build_issue_explanation(
-    row: pd.Series, bronze: BronzeInspection
-) -> str:
+def build_issue_explanation(row: pd.Series, bronze: BronzeInspection) -> str:
     """Build the numbered '{ Issue 1 : ..., Issue 2 : ... }' explanation string."""
     issues: list[str] = []
     status = str(row["status"]).strip().upper()
     err = "" if pd.isna(row["error"]) else str(row["error"]).strip()
 
-    # 1. Job / Log Status issue
     if status == "NOT_FOUND":
-        msg = (
-            "The survey folder was not found in the expected Bronze Zone folder. "
-            "Fix: Confirm the correct Zone/Phase/Cycle/UPC in Bronze and update the run list."
-        )
+        msg = "The survey folder was not found in the expected Bronze Zone folder. Fix: Confirm the correct Zone/Phase/Cycle/UPC in Bronze and update the run list."
         if bronze.queried:
             if bronze.alternate_locations:
                 msg += f" Found in Bronze at: {', '.join(bronze.alternate_locations)}."
@@ -487,65 +388,42 @@ def build_issue_explanation(
                 msg += " Checked Bronze S3 (NSV and NSV_Backup): folder does not exist anywhere."
         issues.append(msg)
     elif status == "MISSING_LOG":
-        msg = (
-            "The Silver run log (run_summary.csv) is missing, so we cannot verify the run. "
-            "Fix: Re-run the Silver pipeline for this survey to generate logs."
-        )
+        msg = "The Silver run log (run_summary.csv) is missing, so we cannot verify the run. Fix: Re-run the Silver pipeline for this survey to generate logs."
         if bronze.queried:
             loc = []
             if bronze.found_in_nsv:
                 loc.append("Source=NSV")
             if bronze.found_in_backup:
                 loc.append("Source=NSV_Backup")
-            msg += (
-                f" Bronze check: found {len(bronze.files)} files in {', '.join(loc)}."
-                if loc
-                else " Bronze check: no files found in NSV or NSV_Backup."
-            )
+            msg += f" Bronze check: found {len(bronze.files)} files in {', '.join(loc)}." if loc else " Bronze check: no files found in NSV or NSV_Backup."
         issues.append(msg)
     elif status == "FAILED":
         simple_err = explain_error_simple(err, status)
         if "openpyxl" in err:
             fix = "Install 'openpyxl' in the Silver runtime environment and re-run."
         elif "Cracking" in err:
-            fix = (
-                "Check the Bronze Cracking file and fix or rename the missing 'Cracking' "
-                "column, then re-run."
-            )
+            fix = "Check the Bronze Cracking file and fix or rename the missing 'Cracking' column, then re-run."
         elif "NAType" in err:
-            fix = (
-                "Clean empty (NA) values in numeric columns in the Bronze file (replace "
-                "with 0 or valid numbers), then re-run."
-            )
+            fix = "Clean empty (NA) values in numeric columns in the Bronze file (replace with 0 or valid numbers), then re-run."
         elif "KeyboardInterrupt" in err:
             fix = "Re-run this survey without interrupting the job."
         else:
             fix = "Fix the error in Bronze or the pipeline and re-run."
         issues.append(f"{simple_err} Fix: {fix}")
 
-    # 2. 18 Parquets issue (when not already explained as 0 tables from NOT_FOUND/FAILED)
     if str(row["18 parquets"]).strip().upper() == "NO" and status == "SUCCESS":
         tables_str = "0" if pd.isna(row["tables"]) else str(int(float(row["tables"])))
         if tables_str == "17":
-            issues.append(
-                "Only 17 of 18 Parquet tables were created. 1 table is missing because "
-                "that data type (for example, potholes) has no rows or no Bronze file. "
-                "Fix: Check if the Bronze file for the missing table exists and re-run."
-            )
+            issues.append("Only 17 of 18 Parquet tables were created. 1 table is missing because that data type (for example, potholes) has no rows or no Bronze file. Fix: Check if the Bronze file for the missing table exists and re-run.")
         else:
-            issues.append(
-                f"Only {tables_str} of 18 Parquet tables were created because required "
-                "Bronze chainage/geometry tables are empty."
-            )
+            issues.append(f"Only {tables_str} of 18 Parquet tables were created because required Bronze chainage/geometry tables are empty.")
 
-    # 3. DQ Report failures (V1-V9)
     sections = parse_braced_list(row.get("section"))
     checks = parse_braced_list(row.get("check"))
     scopes = parse_braced_list(row.get("scope"))
     details = parse_braced_list(row.get("detail"))
 
     for idx, sec in enumerate(sections):
-        # Skip redundant dlm_logs note if status is already FAILED or MISSING_LOG
         if sec == "dlm_logs" and status in {"FAILED", "MISSING_LOG"}:
             continue
         chk = checks[idx] if idx < len(checks) else ""
@@ -553,14 +431,10 @@ def build_issue_explanation(
         dtl = details[idx] if idx < len(details) else ""
         issues.append(explain_dq_item(sec, chk, scp, dtl))
 
-    # 4. Append live Bronze S3 inspection findings if any
     if bronze.queried and bronze.file_findings:
         issues.append("Bronze S3 inspection: " + " | ".join(bronze.file_findings))
     elif not bronze.queried:
-        issues.append(
-            "Bronze S3 was not queried (no AWS credentials in this environment). "
-            "Run this script with AWS credentials to inspect the exact Bronze files."
-        )
+        issues.append("Bronze S3 was not queried (no AWS credentials in this environment). Run this script with AWS credentials to inspect the exact Bronze files.")
 
     formatted = ", ".join(f"Issue {i + 1} : {txt}" for i, txt in enumerate(issues))
     return "{ " + formatted + " }"
@@ -600,45 +474,14 @@ def write_styled_excel(df_out: pd.DataFrame, path: str) -> None:
 
 def main() -> None:
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    parser = argparse.ArgumentParser(
-        description="Investigate Bronze Layer issues for Silver population failures."
-    )
-    parser.add_argument(
-        "--input",
-        default=os.path.join(script_dir, "all.xlsx"),
-        help="Path to all.xlsx",
-    )
-    parser.add_argument(
-        "--output-xlsx",
-        default=os.path.join(script_dir, "bronze_silver_issue_report.xlsx"),
-        help="Output Excel path",
-    )
-    parser.add_argument(
-        "--output-csv",
-        default=os.path.join(script_dir, "bronze_silver_issue_report.csv"),
-        help="Output CSV path",
-    )
-    parser.add_argument(
-        "--output-s3-prefix",
-        default=os.environ.get("OUTPUT_S3_PREFIX", DEFAULT_OUTPUT_S3_PREFIX),
-        help="S3 prefix where output reports are uploaded when AWS credentials are available",
-    )
-    parser.add_argument(
-        "--no-s3-upload",
-        action="store_true",
-        help="Do not upload output reports to S3",
-    )
-    parser.add_argument(
-        "--offline",
-        action="store_true",
-        help="Skip S3 queries and generate report from all.xlsx only",
-    )
-    parser.add_argument(
-        "--workers",
-        type=int,
-        default=8,
-        help="Parallel S3 inspection workers",
-    )
+    parser = argparse.ArgumentParser(description="Investigate Bronze Layer issues for Silver population failures.")
+    parser.add_argument("--input", default=os.environ.get("INPUT_S3_URI", DEFAULT_INPUT_S3_URI), help="Local path or S3 URI to all.xlsx")
+    parser.add_argument("--output-xlsx", default=os.path.join(script_dir, "bronze_silver_issue_report.xlsx"), help="Output Excel path")
+    parser.add_argument("--output-csv", default=os.path.join(script_dir, "bronze_silver_issue_report.csv"), help="Output CSV path")
+    parser.add_argument("--output-s3-prefix", default=os.environ.get("OUTPUT_S3_PREFIX", DEFAULT_OUTPUT_S3_PREFIX), help="S3 prefix where output reports are uploaded")
+    parser.add_argument("--no-s3-upload", action="store_true", help="Do not upload output reports to S3")
+    parser.add_argument("--offline", action="store_true", help="Skip S3 queries and generate report from all.xlsx only")
+    parser.add_argument("--workers", type=int, default=8, help="Parallel S3 inspection workers")
     args = parser.parse_args()
 
     raw_root = os.environ.get("RAW_S3_ROOT", DEFAULT_RAW_S3_ROOT)
@@ -646,10 +489,24 @@ def main() -> None:
     nsv_root = os.environ.get("BRONZE_NSV_ROOT", f"{bronze_root}/Source=NSV")
     bkp_root = os.environ.get("BRONZE_NSV_BACKUP_ROOT", f"{bronze_root}/Source=NSV_Backup")
 
+    s3_client = None
+    if not args.offline:
+        ok, err_msg = check_aws_credentials()
+        if ok:
+            s3_client = boto3.client("s3")
+            print("AWS S3 connected.")
+        else:
+            print(f"WARNING: AWS credentials not available ({err_msg}).")
+
     nsv_bucket, nsv_prefix = parse_s3_uri(nsv_root)
     bkp_bucket, bkp_prefix = parse_s3_uri(bkp_root)
 
-    df = pd.read_excel(args.input, sheet_name="Survey Logs Check", header=1)
+    if args.input.startswith("s3://"):
+        if s3_client is None:
+            raise RuntimeError("AWS credentials are required to read the S3 input workbook")
+        df = read_excel_from_s3(s3_client, args.input)
+    else:
+        df = pd.read_excel(args.input, sheet_name="Survey Logs Check", header=1)
 
     mask = (
         df["status"].astype(str).str.upper().isin(["FAILED", "MISSING_LOG", "NOT_FOUND"])
@@ -659,17 +516,8 @@ def main() -> None:
     flagged = df[mask].copy().reset_index(drop=True)
     print(f"Loaded {len(df)} rows from {args.input}; {len(flagged)} rows require investigation.")
 
-    s3_client = None
-    if not args.offline:
-        ok, err_msg = check_aws_credentials()
-        if ok:
-            s3_client = boto3.client("s3")
-            print(f"AWS S3 connected. Inspecting Bronze at:\n  NSV: {nsv_root}\n  BKP: {bkp_root}")
-        else:
-            print(
-                f"WARNING: AWS credentials not available ({err_msg}). "
-                "Running in offline mode (all.xlsx analysis only)."
-            )
+    if s3_client is not None:
+        print(f"Inspecting Bronze at:\n  NSV: {nsv_root}\n  BKP: {bkp_root}")
 
     inspections: dict[int, BronzeInspection] = {}
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
@@ -702,24 +550,20 @@ def main() -> None:
     for idx, row in flagged.iterrows():
         bronze = inspections[idx]
         sections = parse_braced_list(row.get("section"))
-        output_rows.append(
-            {
-                "zone": row["zone"],
-                "phase": row["phase"],
-                "cycle": row["cycle"],
-                "upc": row["upc"],
-                "status": row["status"],
-                "tables": "" if pd.isna(row["tables"]) else int(float(row["tables"])),
-                "18 parquets": explain_18_parquets(
-                    row["18 parquets"], row["tables"], row["status"], sections, bronze
-                ),
-                "dq_fail": "" if pd.isna(row["dq_fail"]) else int(float(row["dq_fail"])),
-                "error": explain_error_simple(row["error"], row["status"]),
-                "status_dq": row["status.1"],
-                "fail_count": "" if pd.isna(row["fail_count"]) else int(float(row["fail_count"])),
-                "Issue explanation": build_issue_explanation(row, bronze),
-            }
-        )
+        output_rows.append({
+            "zone": row["zone"],
+            "phase": row["phase"],
+            "cycle": row["cycle"],
+            "upc": row["upc"],
+            "status": row["status"],
+            "tables": "" if pd.isna(row["tables"]) else int(float(row["tables"])),
+            "18 parquets": explain_18_parquets(row["18 parquets"], row["tables"], row["status"], sections, bronze),
+            "dq_fail": "" if pd.isna(row["dq_fail"]) else int(float(row["dq_fail"])),
+            "error": explain_error_simple(row["error"], row["status"]),
+            "status_dq": row["status.1"],
+            "fail_count": "" if pd.isna(row["fail_count"]) else int(float(row["fail_count"])),
+            "Issue explanation": build_issue_explanation(row, bronze),
+        })
 
     df_out = pd.DataFrame(output_rows, columns=OUTPUT_COLUMNS)
     df_out.columns = OUTPUT_HEADERS
