@@ -1,5 +1,9 @@
 #!/usr/bin/env python3
-"""Investigate Bronze and Silver issues which affect the 18 required Parquet files."""
+"""Investigate Bronze Layer issues affecting Silver Layer population.
+
+Reads `all.xlsx`, filters surveys that require investigation, inspects the
+corresponding Bronze S3 folders, and writes a 12-column report.
+"""
 
 from __future__ import annotations
 
@@ -73,21 +77,21 @@ def parse_s3_uri(uri: str) -> tuple[str, str]:
     if not uri.startswith("s3://"):
         raise ValueError(f"Invalid S3 URI: {uri}")
     without_scheme = uri[5:]
-    slash_idx = without_scheme.find("/")
-    if slash_idx == -1:
+    slash_index = without_scheme.find("/")
+    if slash_index == -1:
         return without_scheme, ""
-    return without_scheme[:slash_idx], without_scheme[slash_idx + 1:].rstrip("/")
+    return without_scheme[:slash_index], without_scheme[slash_index + 1:].rstrip("/")
 
 
-def parse_braced_list(val: Any) -> list[str]:
-    if pd.isna(val):
+def parse_braced_list(value: Any) -> list[str]:
+    if pd.isna(value):
         return []
-    text = str(val).strip()
+    text = str(value).strip()
     if text.startswith("{") and text.endswith("}"):
         text = text[1:-1].strip()
     if not text:
         return []
-    return [part.strip() for part in text.split(":")]
+    return [item.strip() for item in text.split(":")]
 
 
 def check_aws_credentials() -> tuple[bool, str]:
@@ -99,8 +103,8 @@ def check_aws_credentials() -> tuple[bool, str]:
 
 
 def list_s3_objects(s3_client: Any, bucket: str, prefix: str) -> list[dict[str, Any]]:
-    paginator = s3_client.get_paginator("list_objects_v2")
     objects: list[dict[str, Any]] = []
+    paginator = s3_client.get_paginator("list_objects_v2")
     for page in paginator.paginate(Bucket=bucket, Prefix=prefix):
         for obj in page.get("Contents", []):
             key = obj["Key"]
@@ -130,68 +134,131 @@ def inspect_bronze_survey(
         return info
 
     info.queried = True
-    rel_path = f"Zone={zone}/Phase={phase}/Cycle={cycle}/UPC={upc}/"
+    relative_path = f"Zone={zone}/Phase={phase}/Cycle={cycle}/UPC={upc}/"
+
     try:
-        nsv_objects = list_s3_objects(s3_client, nsv_bucket, f"{nsv_prefix}/{rel_path}")
+        nsv_objects = list_s3_objects(
+            s3_client, nsv_bucket, f"{nsv_prefix}/{relative_path}"
+        )
         if nsv_objects:
             info.found_in_nsv = True
             info.files.extend(nsv_objects)
 
-        bkp_objects = list_s3_objects(s3_client, bkp_bucket, f"{bkp_prefix}/{rel_path}")
+        bkp_objects = list_s3_objects(
+            s3_client, bkp_bucket, f"{bkp_prefix}/{relative_path}"
+        )
         if bkp_objects:
             info.found_in_backup = True
             info.files.extend(bkp_objects)
 
-        info.zero_byte_files = [obj["name"] for obj in info.files if obj["size"] == 0]
+        info.zero_byte_files = [
+            obj["name"] for obj in info.files if obj["size"] == 0
+        ]
     except (ClientError, BotoCoreError) as exc:
         info.error_note = f"S3 read error: {exc}"
+
     return info
 
 
-def get_missing_parquet_files(tables_val: Any, bronze: BronzeInspection) -> list[str]:
-    """Return expected Parquet names not present in the survey inspection."""
-    table_count = 0 if pd.isna(tables_val) else int(float(tables_val))
-    if table_count >= len(EXPECTED_PARQUET_FILES):
+def inspect_silver_survey(
+    s3_client: Any | None,
+    silver_root: str,
+    zone: str,
+    phase: str,
+    cycle: str,
+    upc: str,
+) -> list[dict[str, Any]]:
+    """List exact Silver Parquet files when --silver-s3-root is supplied."""
+    if s3_client is None or not silver_root:
         return []
 
-    available = {
-        str(obj["name"]).strip().lower()
-        for obj in bronze.files
-        if str(obj["name"]).strip().lower().endswith(".parquet")
-    }
+    silver_bucket, silver_prefix = parse_s3_uri(silver_root)
+    relative_path = f"Zone={zone}/Phase={phase}/Cycle={cycle}/UPC={upc}/"
+    candidates = (
+        f"{silver_prefix}/{relative_path}",
+        f"{silver_prefix}/{zone}/{phase}/{cycle}/{upc}/",
+        f"{silver_prefix}/",
+    )
 
-    missing = [
-        filename for filename in EXPECTED_PARQUET_FILES
-        if filename.lower() not in available
-    ]
-
-    # When an exact filename is unavailable, use the workbook count to report
-    # the expected number of missing files instead of reporting every file.
-    if not bronze.queried:
-        return missing
-    if len(missing) > len(EXPECTED_PARQUET_FILES) - table_count:
-        missing = missing[:len(EXPECTED_PARQUET_FILES) - table_count]
-    return missing
+    for prefix in candidates:
+        objects = list_s3_objects(s3_client, silver_bucket, prefix)
+        parquet_files = [
+            obj for obj in objects
+            if obj["name"].lower().endswith(".parquet")
+        ]
+        if parquet_files:
+            return parquet_files
+    return []
 
 
-def explain_error_simple(error_val: Any, status: str) -> str:
-    if pd.isna(error_val) or not str(error_val).strip():
+def explain_error_simple(error_value: Any, status: str) -> str:
+    if pd.isna(error_value) or not str(error_value).strip():
         if str(status).upper() == "SUCCESS":
             return "No job error. The job finished, but data checks found problems."
         return "No error message was recorded."
 
-    err = str(error_val).strip()
-    if "KeyError: 'Cracking'" in err:
+    error = str(error_value).strip()
+    if "KeyError: 'Cracking'" in error:
         return "The program looked for a column named 'Cracking', but that column is missing or has a different name."
-    if "No module named 'openpyxl'" in err:
+    if "No module named 'openpyxl'" in error:
         return "The 'openpyxl' tool is not installed on the server."
-    if "NAType" in err and "float()" in err:
+    if "NAType" in error and "float()" in error:
         return "The program found an empty (NA) cell instead of a number."
-    if "KeyboardInterrupt" in err:
+    if "KeyboardInterrupt" in error:
         return "The job stopped because it was cancelled or interrupted."
-    if "Survey prefix not found" in err:
+    if "Survey prefix not found" in error:
         return "The survey folder was not found in the Bronze Zone folders."
-    return f"The job failed with this error: {err}"
+    return f"The job failed with this error: {error}"
+
+
+def get_missing_parquet_files(
+    tables_value: Any,
+    silver_files: list[dict[str, Any]],
+) -> tuple[int, list[str]]:
+    table_count = 0 if pd.isna(tables_value) else int(float(tables_value))
+    missing_count = len(EXPECTED_PARQUET_FILES) - table_count
+
+    if table_count >= len(EXPECTED_PARQUET_FILES):
+        return table_count, []
+    if missing_count <= 0:
+        return table_count, []
+
+    available = {
+        str(obj["name"]).strip().lower()
+        for obj in silver_files
+        if str(obj["name"]).strip().lower().endswith(".parquet")
+    }
+
+    missing_names = [
+        filename for filename in EXPECTED_PARQUET_FILES
+        if filename.lower() not in available
+    ] if silver_files else []
+
+    return table_count, missing_names
+
+
+def explain_18_parquets(
+    value_18: Any,
+    tables_value: Any,
+    silver_files: list[dict[str, Any]],
+    bronze: BronzeInspection,
+) -> str:
+    if str(value_18).strip().upper() == "YES":
+        return "YES"
+
+    table_count, missing_names = get_missing_parquet_files(tables_value, silver_files)
+    base = f"NO - {table_count} of 18 parquets exist."
+
+    missing_count = len(EXPECTED_PARQUET_FILES) - table_count
+    if missing_count > 0:
+        if missing_names:
+            base += " Missing: " + ", ".join(missing_names) + "."
+        else:
+            base += f" {missing_count} Parquet file(s) are missing."
+
+    if bronze.zero_byte_files:
+        base += " Empty 0-byte Bronze files found: " + ", ".join(bronze.zero_byte_files[:5]) + "."
+    return base
 
 
 def explain_dq_item(section: str, check: str, scope: str, detail: str) -> str:
@@ -201,130 +268,127 @@ def explain_dq_item(section: str, check: str, scope: str, detail: str) -> str:
     dtl = detail.strip()
 
     if sec == "dlm_logs":
-        return "The Silver dq_report.csv file is missing. Fix: Re-run the Silver job and generate the log files."
+        return "The Silver validation report file (dq_report.csv) is missing. Fix: Re-run the Silver job and make sure it writes the log files."
     if sec.startswith("V1"):
-        return f"Table '{scp}' is empty (0 rows). The Bronze source data is missing or has no valid rows. Fix: Check the Bronze input file and re-run."
+        return f"Table '{scp}' is empty (0 rows). The Bronze source data for '{scp}' is missing or has no valid rows. Fix: Check the Bronze input file and re-run."
     if sec.startswith("V3"):
-        return f"In table '{scp}', a road section check failed ({chk} {dtl}). Fix: Verify CA start/end chainage in Bronze."
+        if "1000" in chk:
+            return f"In table '{scp}', a road section is longer than 1000 meters. Fix: Fix the start/end chainage in Bronze so each row is <= 1000 m."
+        return f"CA child check failed for '{scp}' ({chk} {dtl}). Fix: Verify lane intervals and thresholds in Bronze."
     if sec.startswith("V6"):
         return f"Potholes check failed for '{scp}' ({chk} {dtl}). Fix: Remove duplicate pothole IDs or fix missing fields in Bronze."
     if sec.startswith("V9"):
-        return f"Table '{scp}' or chainage/GPS data is invalid or empty ({chk} {dtl}). Fix: Check master_chainage, 10m grid, and lat/long coverage in Bronze."
+        if "empty" in chk.lower():
+            return f"Table '{scp}' (master_chainage) is completely empty. Fix: Add valid chainage and GPS data to Bronze and re-run."
+        return f"Chainage/GPS check failed for '{scp}' ({chk} {dtl}). Fix: Check 10m grid and lat/long coverage in Bronze."
     return f"Validation check failed in {sec} for '{scp}': {chk} {dtl}."
 
 
-def explain_18_parquets(
-    val_18p: Any,
-    tables_val: Any,
+def build_issue_explanation(
+    row: pd.Series,
     bronze: BronzeInspection,
+    silver_files: list[dict[str, Any]],
 ) -> str:
-    if str(val_18p).strip().upper() == "YES":
-        return "YES"
-
-    table_count = 0 if pd.isna(tables_val) else int(float(tables_val))
-    missing = get_missing_parquet_files(tables_val, bronze)
-    base = f"NO - {table_count} of 18 parquets exist."
-
-    if missing:
-        base += " Missing Parquet file(s): " + "; ".join(missing) + "."
-    elif table_count < len(EXPECTED_PARQUET_FILES):
-        base += " The exact missing filename(s) could not be verified."
-
-    if bronze.zero_byte_files:
-        base += " Empty 0-byte Bronze files found: " + ", ".join(bronze.zero_byte_files[:5]) + "."
-    return base
-
-
-def build_issue_explanation(row: pd.Series, bronze: BronzeInspection) -> str:
     issues: list[str] = []
     status = str(row["status"]).strip().upper()
 
     if str(row["18 parquets"]).strip().upper() == "NO":
-        table_count = 0 if pd.isna(row["tables"]) else int(float(row["tables"]))
-        missing = get_missing_parquet_files(row["tables"], bronze)
-        if missing:
-            issues.append(
-                f"Only {table_count} of 18 Parquet files were created. "
-                "Missing Parquet file(s): " + "; ".join(missing) + "\. "
-                "Fix: Check these files in Bronze/Silver and re-run the survey."
-            )
-        else:
-            issues.append(
-                f"Only {table_count} of 18 Parquet files were created. "
-                "The exact missing filename(s) could not be verified. "
-                "Fix: Check the required Bronze data and re-run the survey."
-            )
+        table_count, missing_names = get_missing_parquet_files(row["tables"], silver_files)
+        missing_count = len(EXPECTED_PARQUET_FILES) - table_count
+        if missing_count > 0:
+            if missing_names:
+                issues.append(
+                    f"Only {table_count} of 18 Parquet files were created. "
+                    "Missing: " + ", ".join(missing_names)
+                    + ". Fix: Check these required files and re-run."
+                )
+            else:
+                issues.append(
+                    f"Only {table_count} of 18 Parquet files were created. "
+                    f"{missing_count} Parquet file(s) are missing. "
+                    "Fix: Check the required Bronze data and re-run."
+                )
 
     if status == "NOT_FOUND":
-        issues.append("The survey folder was not found in the expected Bronze Zone folder. Fix: Confirm Zone/Phase/Cycle/UPC in Bronze and update the run list.")
+        issues.append("The survey folder was not found in the expected Bronze Zone folder. Fix: Confirm the correct Zone/Phase/Cycle/UPC in Bronze and update the run list.")
     elif status == "MISSING_LOG":
         issues.append("The Silver run log (run_summary.csv) is missing. Fix: Re-run the Silver pipeline and create the log files.")
     elif status == "FAILED":
-        err = "" if pd.isna(row["error"]) else str(row["error"])
-        simple_err = explain_error_simple(err, status)
-        if "Cracking" in err:
-            fix = "Check or rename the missing 'Cracking' column in Bronze, then re-run."
-        elif "NAType" in err:
-            fix = "Clean empty numeric values in Bronze, then re-run."
+        error = "" if pd.isna(row["error"]) else str(row["error"])
+        simple_error = explain_error_simple(error, status)
+        if "openpyxl" in error:
+            fix = "Install 'openpyxl' in the Silver runtime and re-run."
+        elif "Cracking" in error:
+            fix = "Check the Bronze Cracking file and fix or rename the missing 'Cracking' column, then re-run."
+        elif "NAType" in error:
+            fix = "Clean empty (NA) values in numeric Bronze columns and re-run."
         else:
             fix = "Fix the Bronze or pipeline error and re-run."
-        issues.append(f"{simple_err} Fix: {fix}")
+        issues.append(f"{simple_error} Fix: {fix}")
 
     sections = parse_braced_list(row.get("section"))
     checks = parse_braced_list(row.get("check"))
     scopes = parse_braced_list(row.get("scope"))
     details = parse_braced_list(row.get("detail"))
-    for idx, sec in enumerate(sections):
-        if sec == "dlm_logs" and status in {"FAILED", "MISSING_LOG"}:
+
+    for index, section in enumerate(sections):
+        if section == "dlm_logs" and status in {"FAILED", "MISSING_LOG"}:
             continue
-        chk = checks[idx] if idx < len(checks) else ""
-        scp = scopes[idx] if idx < len(scopes) else ""
-        dtl = details[idx] if idx < len(details) else ""
-        issues.append(explain_dq_item(sec, chk, scp, dtl))
+        check = checks[index] if index < len(checks) else ""
+        scope = scopes[index] if index < len(scopes) else ""
+        detail = details[index] if index < len(details) else ""
+        issues.append(explain_dq_item(section, check, scope, detail))
 
     if bronze.queried and bronze.file_findings:
         issues.append("Bronze S3 inspection: " + " | ".join(bronze.file_findings))
     elif not bronze.queried:
-        issues.append("Bronze S3 was not queried (no AWS credentials). Run with AWS credentials to identify exact missing files.")
+        issues.append("Bronze S3 was not queried (no AWS credentials). Run with AWS credentials to inspect the exact Bronze files.")
 
-    formatted = ", ".join(f"Issue {i + 1} : {text}" for i, text in enumerate(issues))
+    formatted = ", ".join(
+        f"Issue {index + 1} : {message}"
+        for index, message in enumerate(issues)
+    )
     return "{ " + formatted + " }"
 
 
 def write_styled_excel(df_out: pd.DataFrame, path: str) -> None:
-    wb = openpyxl.Workbook()
-    ws = wb.active
-    ws.title = "Bronze_Silver_Issues"
+    workbook = openpyxl.Workbook()
+    worksheet = workbook.active
+    worksheet.title = "Bronze_Silver_Issues"
 
     header_fill = PatternFill(start_color="D9E1F2", end_color="D9E1F2", fill_type="solid")
     header_font = Font(bold=True, size=11)
-    ws.append(OUTPUT_HEADERS)
-    for col_idx in range(1, len(OUTPUT_HEADERS) + 1):
-        cell = ws.cell(row=1, column=col_idx)
+
+    worksheet.append(OUTPUT_HEADERS)
+    for column_index in range(1, len(OUTPUT_HEADERS) + 1):
+        cell = worksheet.cell(row=1, column=column_index)
         cell.fill = header_fill
         cell.font = header_font
         cell.alignment = Alignment(horizontal="center", vertical="center", wrap_text=True)
 
     for row_values in df_out.itertuples(index=False, name=None):
-        ws.append(list(row_values))
+        worksheet.append(list(row_values))
 
     widths = [8, 8, 8, 22, 14, 9, 42, 10, 48, 10, 12, 75]
-    for idx, width in enumerate(widths, start=1):
-        ws.column_dimensions[openpyxl.utils.get_column_letter(idx)].width = width
-    for row in ws.iter_rows(min_row=2, max_row=ws.max_row):
+    for index, width in enumerate(widths, start=1):
+        worksheet.column_dimensions[openpyxl.utils.get_column_letter(index)].width = width
+
+    for row in worksheet.iter_rows(min_row=2, max_row=worksheet.max_row):
         for cell in row:
             cell.alignment = Alignment(vertical="top", wrap_text=True)
-    ws.freeze_panes = "A2"
-    wb.save(path)
+
+    worksheet.freeze_panes = "A2"
+    workbook.save(path)
 
 
 def main() -> None:
     script_dir = os.path.dirname(os.path.abspath(__file__))
-    parser = argparse.ArgumentParser(description="Investigate Bronze Layer issues for Silver population failures.")
+    parser = argparse.ArgumentParser(description="Investigate Bronze and Silver Parquet issues.")
     parser.add_argument("--input", default=os.environ.get("INPUT_S3_URI", DEFAULT_INPUT_S3_URI))
     parser.add_argument("--output-xlsx", default=os.path.join(script_dir, "bronze_silver_issue_report.xlsx"))
     parser.add_argument("--output-csv", default=os.path.join(script_dir, "bronze_silver_issue_report.csv"))
     parser.add_argument("--output-s3-prefix", default=os.environ.get("OUTPUT_S3_PREFIX", DEFAULT_OUTPUT_S3_PREFIX))
+    parser.add_argument("--silver-s3-root", default=os.environ.get("SILVER_S3_ROOT", ""), help="S3 root that contains the generated 18 Silver Parquet files")
     parser.add_argument("--no-s3-upload", action="store_true")
     parser.add_argument("--offline", action="store_true")
     parser.add_argument("--workers", type=int, default=8)
@@ -332,19 +396,19 @@ def main() -> None:
 
     bronze_root = os.environ.get("BRONZE_S3_ROOT", os.environ.get("RAW_S3_ROOT", DEFAULT_RAW_S3_ROOT))
     nsv_root = os.environ.get("BRONZE_NSV_ROOT", f"{bronze_root}/Source=NSV")
-    bkp_root = os.environ.get("BRONZE_NSV_BACKUP_ROOT", f"{bronze_root}/Source=NSV_Backup")
+    backup_root = os.environ.get("BRONZE_NSV_BACKUP_ROOT", f"{bronze_root}/Source=NSV_Backup")
 
     s3_client = None
     if not args.offline:
-        ok, error_message = check_aws_credentials()
-        if ok:
+        credentials_available, credential_error = check_aws_credentials()
+        if credentials_available:
             s3_client = boto3.client("s3")
             print("AWS S3 connected.")
         else:
-            print(f"WARNING: AWS credentials not available ({error_message}).")
+            print(f"WARNING: AWS credentials not available ({credential_error}).")
 
     nsv_bucket, nsv_prefix = parse_s3_uri(nsv_root)
-    bkp_bucket, bkp_prefix = parse_s3_uri(bkp_root)
+    backup_bucket, backup_prefix = parse_s3_uri(backup_root)
 
     if args.input.startswith("s3://"):
         if s3_client is None:
@@ -364,28 +428,50 @@ def main() -> None:
     print(f"Loaded {len(df)} rows; {len(flagged)} rows require investigation.")
 
     inspections: dict[int, BronzeInspection] = {}
+    silver_inspections: dict[int, list[dict[str, Any]]] = {}
+
     with ThreadPoolExecutor(max_workers=max(1, args.workers)) as pool:
         futures = {}
-        for idx, row in flagged.iterrows():
+        for index, row in flagged.iterrows():
             future = pool.submit(
                 inspect_bronze_survey,
                 s3_client,
                 nsv_bucket,
                 nsv_prefix,
-                bkp_bucket,
-                bkp_prefix,
+                backup_bucket,
+                backup_prefix,
                 str(row["zone"]).strip(),
                 str(row["phase"]).strip(),
                 str(row["cycle"]).strip(),
                 str(row["upc"]).strip(),
             )
-            futures[future] = idx
+            futures[future] = (index, "bronze", row)
+
+            if args.silver_s3_root:
+                silver_future = pool.submit(
+                    inspect_silver_survey,
+                    s3_client,
+                    args.silver_s3_root,
+                    str(row["zone"]).strip(),
+                    str(row["phase"]).strip(),
+                    str(row["cycle"]).strip(),
+                    str(row["upc"]).strip(),
+                )
+                futures[silver_future] = (index, "silver", row)
+
         for future in as_completed(futures):
-            inspections[futures[future]] = future.result()
+            index, file_type, _ = futures[future]
+            if file_type == "bronze":
+                inspections[index] = future.result()
+            else:
+                silver_inspections[index] = future.result()
 
     output_rows: list[dict[str, Any]] = []
-    for idx, row in flagged.iterrows():
-        bronze = inspections[idx]
+    for index, row in flagged.iterrows():
+        bronze = inspections.get(index, BronzeInspection())
+        silver_files = silver_inspections.get(index, [])
+        sections = parse_braced_list(row.get("section"))
+
         output_rows.append({
             "zone": row["zone"],
             "phase": row["phase"],
@@ -393,28 +479,29 @@ def main() -> None:
             "upc": row["upc"],
             "status": row["status"],
             "tables": "" if pd.isna(row["tables"]) else int(float(row["tables"])),
-            "18 parquets": explain_18_parquets(row["18 parquets"], row["tables"], bronze),
+            "18 parquets": explain_18_parquets(row["18 parquets"], row["tables"], silver_files, bronze),
             "dq_fail": "" if pd.isna(row["dq_fail"]) else int(float(row["dq_fail"])),
             "error": explain_error_simple(row["error"], row["status"]),
             "status_dq": row["status.1"],
             "fail_count": "" if pd.isna(row["fail_count"]) else int(float(row["fail_count"])),
-            "Issue explanation": build_issue_explanation(row, bronze),
+            "Issue explanation": build_issue_explanation(row, bronze, silver_files),
         })
 
     df_out = pd.DataFrame(output_rows, columns=OUTPUT_COLUMNS)
     df_out.columns = OUTPUT_HEADERS
     df_out.to_csv(args.output_csv, index=False)
     write_styled_excel(df_out, args.output_xlsx)
+
     print(f"Saved Excel report: {args.output_xlsx}")
     print(f"Saved CSV report:   {args.output_csv}")
 
     if s3_client is not None and not args.no_s3_upload:
-        bucket, prefix = parse_s3_uri(args.output_s3_prefix)
+        output_bucket, output_prefix = parse_s3_uri(args.output_s3_prefix)
         for local_path in (args.output_xlsx, args.output_csv):
             filename = os.path.basename(local_path)
-            key = f"{prefix}/{filename}" if prefix else filename
-            s3_client.upload_file(local_path, bucket, key)
-            print(f"Uploaded to S3: s3://{bucket}/{key}")
+            s3_key = f"{output_prefix}/{filename}" if output_prefix else filename
+            s3_client.upload_file(local_path, output_bucket, s3_key)
+            print(f"Uploaded to S3: s3://{output_bucket}/{s3_key}")
 
 
 if __name__ == "__main__":
