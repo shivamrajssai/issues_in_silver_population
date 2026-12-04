@@ -33,7 +33,7 @@ DEFAULT_RAW_S3_ROOT = (
     "55f24056-457d-4fa3-8b3e-37e087c38424/volumes/"
     "c64fa424-f253-41fb-88aa-7cc7169eea13/final_bronze_output"
 )
-DEFAULT_INPUT_S3_URI = "s3://dhms-new-stgae/DHMS/NSV/Silver/logs check/all.xlsx"
+DEFAULT_INPUT_S3_URI = "s3://dhms-new-stgae/DHMS/NSV/Silver/logs check/all_surveys.xlsx"
 DEFAULT_OUTPUT_S3_PREFIX = "s3://dhms-new-stgae/DHMS/NSV/Silver/logs check/"
 
 OUTPUT_COLUMNS = [
